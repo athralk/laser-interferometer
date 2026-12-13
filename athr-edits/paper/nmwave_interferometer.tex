@@ -1,0 +1,537 @@
+\documentclass[10pt,a4paper]{article}
+\usepackage[margin=2.1cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{siunitx}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,calc,fit,decorations.pathreplacing}
+\usepackage[european,cuteinductors]{circuitikz}
+\usepackage{caption}
+\usepackage{float}
+\usepackage{enumitem}
+\usepackage[colorlinks=true,linkcolor=blue!50!black,urlcolor=blue!50!black]{hyperref}
+\setlist{itemsep=1pt,topsep=3pt}
+\sisetup{per-mode=symbol}
+\captionsetup{font=small,labelfont=bf}
+
+\newcommand{\inferred}{\textsuperscript{\textcolor{orange!80!black}{\textbf{[inferred]}}}}
+\newcommand{\keypoint}[1]{\par\smallskip\noindent\fcolorbox{blue!40!black}{blue!4}{\parbox{\dimexpr\linewidth-2\fboxsep-2\fboxrule}{\small\textbf{Key point.} #1}}\par\smallskip}
+
+\title{\textbf{The nmWave Interferometer:}\\[2pt]
+\large A low-cost laser-diode displacement interferometer.\\Optics, electronics and firmware, reconstructed from the open-source design files}
+\author{Study notes compiled from the \texttt{nmWave-Interferometer} repository}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent
+The nmWave project is an open-source homodyne Michelson interferometer. It measures how far a target moves, with sub-micrometre precision, over a range of a few hundred millimetres. It is built from cheap parts: a \SI{516}{nm} single-mode green laser diode, an \emph{uncoated} float-glass beam splitter ground by hand, two glass corner-cube retroreflectors, lens-less silicon PIN photodiodes, and two custom PCBs around an STM32G431 microcontroller. These notes rebuild the design from the repository's KiCad schematics, LTspice simulation, FreeCAD models and firmware. They cover the physics of every stage (interference, Fresnel splitting, coherence, quadrature detection, environmental errors) and the electronics behind each part of that physics (current source, temperature control, transimpedance front-end, simultaneous ADC sampling). Every number quoted for a circuit is worked out from the component values in the schematics. Where the repository does not say \emph{why} something was done, the reasoning is labelled \inferred.
+\end{abstract}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.62\linewidth]{figs/interferometer.jpg}
+  \caption{The prototype: aluminium case, laser mount (front right), the ground glass beam splitter, a corner-cube retroreflector, and the green beam lighting up the internal optics.}
+  \label{fig:proto}
+\end{figure}
+
+\tableofcontents
+
+%=====================================================================
+\section{What the device is and what it measures}
+%=====================================================================
+An interferometer does not measure distance directly. It measures how the \emph{optical phase} between two copies of one laser beam changes. One copy (the \emph{reference arm}) goes to a fixed retroreflector. The other (the \emph{measurement arm}) goes to a retroreflector fixed to the moving object. When the two copies recombine, their sum gets brighter or darker as the measurement arm gets longer or shorter. Each bright--dark--bright cycle (a \emph{fringe}) means the target has moved
+\begin{equation}
+  \Delta L_\text{fringe} = \frac{\lambda}{2n} \approx \frac{\SI{516}{nm}}{2} = \SI{258}{nm},
+\end{equation}
+where $n\approx1.00027$ is the refractive index of air. The factor 2 is there because the light travels the extra distance twice, out and back. Counting fringes gives coarse displacement. \emph{Interpolating} inside a fringe, by measuring the phase continuously, gives nanometre-level resolution.
+
+The device therefore measures \textbf{relative displacement}, not absolute distance. If the beam is blocked, the count is lost.
+
+\paragraph{Design goals stated in the README.} Measure changes in distance over hundreds of millimetres with sub-\si{\micro\metre} precision. Use low-cost, widely available components. Balance ease of manufacture against performance.
+
+\paragraph{Three subsystems.}
+\begin{enumerate}
+  \item \textbf{Optics}: laser diode + collimating lens, a 6\,mm float-glass beam splitter, two corner-cube retroreflectors, a fold mirror, and four photodiodes (\S\ref{sec:optics}).
+  \item \textbf{Electronics}: a \emph{photodiode board} inside the case (photodiodes, amplifiers, laser supply filter) and a \emph{control board} (MCU, laser current source, heater driver, precision temperature ADC). The two are joined by a 12-way cable and two coax leads (\S\ref{sec:electronics}).
+  \item \textbf{Firmware}: STM32G431 code that samples the two phase channels simultaneously, reads the temperatures, drives the heater and modulates the laser current (\S\ref{sec:firmware}).
+\end{enumerate}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.85\linewidth]{figs/FreeCAD-Model.jpg}
+  \caption{FreeCAD assembly \texttt{Interferometer\_v5}: base plate, case, laser mount (gold), beam splitter, two corner-cube reflectors, mirror, PCB proxy, mount plate and sphere base.}
+  \label{fig:cad}
+\end{figure}
+
+\subsection*{Laser safety}
+\begin{minipage}{0.08\linewidth}\includegraphics[width=\linewidth]{figs/laser_hazard.jpg}\end{minipage}\hfill
+\begin{minipage}{0.9\linewidth}\small
+The recommended PLT5\,516FA gives up to \SI{30}{mW} at \SI{516}{nm}. That is a \textbf{Class 3B} source; the Class 2 limit is \SI{1}{mW}. Once collimated, the beam keeps its power density over metres, and the glass surfaces throw stray reflections in unexpected directions (Fig.~\ref{fig:sim}). Wear goggles rated OD\,$\geq$\,3 at 510--530\,nm whenever the laser is powered and the case is open. The README says the same.
+\end{minipage}
+
+%=====================================================================
+\section{Optical physics}\label{sec:optics}
+%=====================================================================
+
+\subsection{Two-beam interference}
+Model the light in each arm as a scalar field $E_k = \sqrt{I_k}\,e^{i(\omega t-\phi_k)}$. A square-law detector (a photodiode) responds to the time-averaged intensity of the sum:
+\begin{equation}
+  I = |E_1+E_2|^2 = I_1 + I_2 + 2\sqrt{I_1I_2}\,\gamma\cos(\phi_1-\phi_2) \equiv I_0\left[1 + V\cos\varphi\right].
+  \label{eq:interference}
+\end{equation}
+Here $\gamma\le1$ is the mutual coherence of the two beams (\S\ref{sec:coherence}), and the \emph{fringe visibility} is
+\begin{equation}
+  V = \frac{I_\text{max}-I_\text{min}}{I_\text{max}+I_\text{min}} = \gamma\,\frac{2\sqrt{I_1I_2}}{I_1+I_2}.
+  \label{eq:visibility}
+\end{equation}
+Visibility is highest when the two arms deliver \emph{equal} power, the beams overlap perfectly with parallel wavefronts, and the light is coherent over the path difference.
+
+\paragraph{Phase versus displacement.} If the measurement arm has geometric length $L_m$ and the reference arm $L_r$, then
+\begin{equation}
+  \varphi = \frac{2\pi}{\lambda_0}\, 2n\,(L_m - L_r) \quad\Longrightarrow\quad
+  \boxed{\;\Delta L = \frac{\lambda_0}{4\pi n}\,\Delta\varphi\;}
+  \label{eq:phase}
+\end{equation}
+where $\lambda_0$ is the \emph{vacuum} wavelength. Everything the firmware has to do comes down to recovering $\Delta\varphi$ as accurately as possible and multiplying by $\lambda_0/(4\pi n)$.
+
+\subsection{Why corner cubes instead of flat mirrors}
+A corner-cube retroreflector (CCR) is three mutually perpendicular reflecting faces; here they are total internal reflection faces of a solid glass cube. Each reflection flips one component of the direction vector, so after three reflections $\hat{k}_\text{out} = -\hat{k}_\text{in}$ \emph{whatever the tilt of the cube}. Two consequences matter here:
+\begin{enumerate}
+  \item \textbf{Tilt insensitivity.} A flat mirror tilted by $\theta$ deflects the return beam by $2\theta$. A few \si{\micro\radian} of wobble on a moving stage would wash out the fringes. A CCR always sends the beam straight back, so the moving target can rock without losing the signal.
+  \item \textbf{Lateral offset, so no feedback into the laser.} A beam entering a CCR a distance $d$ from its apex comes back parallel but offset by $2d$. The returning beams therefore hit the beam splitter at a \emph{different spot} from the outgoing beam and leave toward the detectors, not back into the laser. This matters because a semiconductor laser is extremely sensitive to optical feedback: light re-entering the cavity causes mode hopping and line broadening, which destroys coherence.
+\end{enumerate}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[scale=0.95,>=Latex,
+   beam/.style={very thick,green!60!black},
+   beamr/.style={very thick,green!40!black,dashed}]
+  % laser
+  \draw[fill=gray!30] (-0.5,4.3) rectangle (0.5,5.3); \node at (0,4.8) {\scriptsize LD};
+  \draw[fill=blue!15] (-0.45,3.9) ellipse (0.45 and 0.08); \node[right] at (0.5,3.95) {\scriptsize collimator};
+  % beamsplitter plate at 45 deg
+  \draw[fill=cyan!15,rotate around={45:(0,0)}] (-1.0,-0.18) rectangle (1.0,0.18);
+  \node[align=left] at (2.1,0.95) {\scriptsize uncoated glass\\[-2pt]\scriptsize plate, 6\,mm};
+  % incoming
+  \draw[beam,->] (0,3.85) -- (0,0.05);
+  % reflected to reference CCR (left)
+  \draw[beam,->] (0,0.05) -- (-4.6,0.05);
+  % reference CCR
+  \draw[fill=gray!20] (-5.4,-0.7) -- (-4.6,0.4) -- (-4.6,-1.0) -- cycle; \node[left] at (-5.4,-0.3) {\scriptsize ref.\ CCR (fixed)};
+  \draw[beamr,->] (-4.6,-0.55) -- (-0.55,-0.55);
+  % transmitted to measurement CCR (down)
+  \draw[beam,->] (0,0.05) -- (0,-3.8);
+  \draw[fill=gray!20] (-0.2,-4.6) -- (0.95,-3.8) -- (-0.55,-3.8) -- cycle; \node[right] at (0.95,-4.3) {\scriptsize meas.\ CCR (moving)};
+  \draw[<->,thick] (-1.3,-3.3) -- (-1.3,-4.5); \node[left] at (-1.3,-3.9) {\scriptsize $\Delta L$};
+  \draw[beamr,->] (0.55,-3.8) -- (0.55,-0.55);
+  % recombined output
+  \draw[beamr,->] (0.55,-0.55) -- (3.6,-0.55);
+  \draw[fill=black] (3.6,-0.9) rectangle (3.75,-0.2); \node[right,align=left] at (3.8,-0.55) {\scriptsize photodiodes\\[-2pt]\scriptsize A, B};
+  % offset annotation
+  \draw[decorate,decoration={brace,amplitude=3pt}] (-4.4,0.05) -- (-4.4,-0.55) node[midway,right=2pt] {\scriptsize $2d$};
+\end{tikzpicture}
+\caption{Functional layout (not to scale; the real component positions are in Figs.~\ref{fig:sim} and~\ref{fig:layout}). Solid: outgoing beams. Dashed: beams returned by the CCRs, offset sideways by $2d$ so they meet at a different spot on the splitter and leave toward the photodiodes instead of the laser.}
+\label{fig:michelson}
+\end{figure}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.48\linewidth]{figs/optical_sim.jpg}\hfill
+  \includegraphics[width=0.48\linewidth]{figs/optical_layout.jpg}
+  \caption{Left: ray-traced render embedded in \texttt{Interferometer.FCStd} (``optical\_sim''), showing the internal reference CCR (left), the external CCR (right), the beam splitter, the two bright detector spots, and the faint ghost beams from the second glass surface. Right: \texttt{OpticalLayoutTemplate} with the laser mount (gold), the 45$^\circ$ beam splitter, two CCRs and the fold mirror.}
+  \label{fig:sim}\label{fig:layout}
+\end{figure}
+
+\subsection{The uncoated beam splitter: Fresnel reflection}
+Commercial interferometers use dielectric-coated 50/50 splitters. This design uses a plain piece of \SI{6}{mm} float glass, ground to $22\times13\times\SI{6}{mm}$ (\texttt{Beamsplitter.FCStd}), and relies on the natural reflection at the air--glass boundary. The Fresnel equations give the amplitude reflection coefficients at incidence $\theta_i$ with refraction angle $\theta_t$ ($\sin\theta_i = n\sin\theta_t$):
+\begin{equation}
+  r_s = \frac{\cos\theta_i - n\cos\theta_t}{\cos\theta_i + n\cos\theta_t},\qquad
+  r_p = \frac{n\cos\theta_i - \cos\theta_t}{n\cos\theta_i + \cos\theta_t}.
+\end{equation}
+For $n=1.52$ and $\theta_i=45^\circ$: $\theta_t=27.7^\circ$, and
+\begin{equation}
+  R_s = r_s^2 \approx 9.7\,\%,\qquad R_p = r_p^2 \approx 0.9\,\%.
+\end{equation}
+
+\keypoint{Laser diodes emit \textbf{linearly polarised} light. With the polarisation \emph{s} (perpendicular to the plane of incidence) the splitter reflects $\sim$10\,\%; with \emph{p} only $\sim$1\,\%. Rotate the laser diode in its mount so the beam is s-polarised at the splitter. This is a free factor of 10 in signal.\inferred}
+
+\paragraph{Why such a lopsided splitter still gives full contrast.} In a Michelson each arm meets the splitter \emph{twice}. Call the reflectance $R$ and the transmittance $T\approx(1-R)^2$ (two surfaces crossed). At the output port that combines ``reflect then transmit'' with ``transmit then reflect'':
+\begin{equation}
+  I_1 = R\,T\,I_\text{in},\quad I_2 = T\,R\,I_\text{in}\quad\Rightarrow\quad I_1=I_2 \Rightarrow V = 1 \ \text{(ideal)}.
+\end{equation}
+The two arms are \emph{automatically balanced}, whatever $R$ is. The price is efficiency: the peak output is $4RT\,I_\text{in}\approx 32\,\%$ of the laser power for s-polarisation. The other port combines $R\!\cdot\!R$ with $T\!\cdot\!T$; its visibility, from Eq.~\eqref{eq:visibility}, is only $2RT/(R^2+T^2)\approx0.23$. That is why the detectors sit on the balanced port.
+
+\paragraph{Why the plate is \SI{6}{mm} thick.} An uncoated plate reflects from \emph{both} faces. The back-face reflection is about as strong as the front one ($\approx T\cdot R$) and travels parallel to it, shifted sideways by
+\begin{equation}
+  \Delta x = 2t\tan\theta_t\cos\theta_i = 2(\SI{6}{mm})(0.526)(0.707) \approx \SI{4.5}{mm}.
+\end{equation}
+In a thin plate the two reflections would overlap and interfere with each other, scrambling the fringes. A thick plate separates the ghost by more than a beam diameter, so each detector sees a clean two-beam pattern. These ghosts are the faint parallel beams in Fig.~\ref{fig:sim}.\inferred
+
+\subsection{Coherence: why the choice of laser diode matters}\label{sec:coherence}
+Interference requires the two beams to be coherent with each other, i.e.\ their optical path difference (OPD) must be shorter than the laser's \emph{coherence length}:
+\begin{equation}
+  L_c \approx \frac{\lambda^2}{\Delta\lambda} = \frac{c}{\pi\,\Delta\nu}\ (\text{Lorentzian line}),\qquad
+  \text{OPD} = 2\,|L_m - L_r| \ll L_c.
+\end{equation}
+A multimode diode with $\Delta\lambda\approx\SI{1}{nm}$ has $L_c\approx\SI{0.27}{mm}$, which is useless here. A diode running on a \emph{single longitudinal mode} has a linewidth of MHz and $L_c$ of metres. That is why the README's table of tested diodes matters: some green InGaN parts (PLT5\,516FA, PLT520B with $L_c>\SI{4}{m}$) run single-mode at the right current, while the 405\,nm SLD3232VF was ``not good''. The ``optimal drive current'' column (e.g.\ \SI{36}{mA} for the PLT5\,516FA, well below its \SI{100}{mA} rating) is the current at which the diode was found to run cleanly single-mode.
+
+\paragraph{Mode hops.} An edge-emitting Fabry--P\'erot diode chip of length $L_\text{chip}\approx\SI{600}{\micro\metre}$ and group index $n_g\approx2.5$ supports longitudinal modes spaced by
+\begin{equation}
+  \Delta\nu_\text{FSR} = \frac{c}{2n_gL_\text{chip}} \approx \SI{100}{GHz}\quad(\Delta\lambda\approx\SI{0.09}{nm}).
+\end{equation}
+As temperature or current changes, the gain peak drifts and the laser eventually \emph{hops} to the next mode. With an arm imbalance of \SI{100}{mm} (OPD $=\SI{0.2}{m}$), one hop shifts the phase by $\text{OPD}\,\Delta\lambda/\lambda^2\approx 67$ fringes, i.e.\ a \SI{17}{\micro\metre} jump in apparent position. \textbf{Holding the diode at a fixed temperature and current is therefore not optional.} That is the job of the heater, the NTC and the precision current source.
+
+\subsection{Wavelength stability sets the scale}
+Equation~\eqref{eq:phase} uses $\lambda_0$ as the ruler. Even without mode hops, the emission wavelength of an InGaN diode drifts by roughly $d\lambda/dT\approx\SI{0.05}{nm/K}$ (typical; check the datasheet), i.e.\ $\approx\SI{100}{ppm/K}$. For a stationary target with OPD $=\SI{0.2}{m}$ that is about 38 fringes of \emph{apparent} motion per kelvin (the \emph{dead-path} error). The 16-bit temperature ADC resolves about \SI{2}{mK} (\S\ref{sec:ntc}), so a good control loop can hold the scale to around 1\,ppm.
+
+\paragraph{Absolute wavelength.} The nominal \SI{516}{nm} carries a tolerance of several nm, i.e.\ a scale error near 1\,\%. \emph{Precision} (repeatability) can be nanometres while \emph{accuracy} is only as good as your knowledge of $\lambda_0$. Calibrate against a known displacement, or measure $\lambda_0$ with a spectrometer.
+
+\subsection{Refractive index of air}
+From the Edlén equation near standard conditions: $\partial n/\partial T\approx\SI{-0.93}{ppm/K}$, $\partial n/\partial p\approx\SI{+0.27}{ppm/hPa}$, humidity $\approx\SI{-0.01}{ppm}/\%\text{RH}$. Over \SI{100}{mm}, a \SI{1}{K} change in air temperature looks like a \SI{93}{nm} movement. The photodiode board has a second NTC input (\texttt{NTC2}, connector J6), routed to the second channel of the 16-bit ADC, presumably for this air-temperature correction.\inferred
+
+\subsection{Gaussian beam and geometry errors}
+A collimated Gaussian beam with waist $w_0$ diverges at $\theta=\lambda/(\pi w_0)$ and stays collimated over the Rayleigh range $z_R=\pi w_0^2/\lambda$. For $w_0=\SI{1}{mm}$: $\theta\approx\SI{0.16}{mrad}$ and $z_R\approx\SI{6}{m}$, comfortably more than the working range.
+
+\begin{itemize}
+  \item \textbf{Cosine error}: if the beam is at angle $\alpha$ to the direction of motion, the instrument reads $\Delta L\cos\alpha\approx\Delta L(1-\alpha^2/2)$. Here 1\,mrad gives 0.5\,ppm.
+  \item \textbf{Abbe error}: if the beam is offset by $h$ from the point you care about and the stage pitches by $\epsilon$, the error is $h\epsilon$. For example, \SI{10}{mm}\,$\times$\,\SI{10}{\micro\radian} $=\SI{100}{nm}$. Keep the beam in line with the point of interest.
+\end{itemize}
+
+\subsection{Quadrature: knowing which way the target moved}\label{sec:quadrature}
+A single detector gives $I\propto 1+V\cos\varphi$. Because $\cos$ is even, forward and backward motion give the same signal, and near a fringe peak the sensitivity $dI/d\varphi$ drops to zero. The fix is a \emph{second} signal with a phase offset $\delta$:
+\begin{align}
+  A &= a_0 + a\cos\varphi, \label{eq:A}\\
+  B &= b_0 + b\cos(\varphi - \delta).\label{eq:B}
+\end{align}
+With $\delta=90^\circ$, $(A-a_0)/a=\cos\varphi$ and $(B-b_0)/b=\sin\varphi$, so the point $(A,B)$ moves round a circle (a \emph{Lissajous figure}). The direction of rotation gives the direction of motion, and the angle gives $\varphi$ via $\operatorname{atan2}$.
+
+\paragraph{How this design makes two phases.} The photodiode board has \emph{two} fast channels, \texttt{PhaseA} and \texttt{PhaseB}, whose photodiodes (D2, D4) sit next to each other under ``TIA-Amplifier 1'', plus two slow channels (D3, D5) at a second spot under ``TIA-Amplifier 2'' (Fig.~\ref{fig:pdboard}). The README asks for small active areas ($\sim$1\,mm$^2$) and has you grind off the lens so the diodes can sit close together. That points to the two diodes \emph{sampling different parts of the interference field}. The repository does not document the mechanism. Two physically reasonable possibilities:\inferred
+\begin{itemize}
+  \item \textbf{Tilted-fringe sampling.} If the recombined beams cross at a small angle $\alpha$, the spot is striped with fringes of period $\Lambda\approx\lambda/\alpha$. Two detectors spaced by $s$ along the stripes see $\delta=2\pi s/\Lambda$; set $s=\Lambda/4$ for quadrature.
+  \item \textbf{Separate surface reflections.} The front- and back-surface beam pairs (\SI{4.5}{mm} apart, about the pitch of two 3\,mm diodes) form separate interference spots. Their relative phase is fixed by the reflection phases (external vs.\ internal reflection; Stokes: $r'=-r$) and the glass paths, and can be tuned slightly by the plate angle.
+\end{itemize}
+Either way, $\delta$ will \emph{not} be exactly $90^\circ$, and $a,b,a_0,b_0$ will differ between channels. Correct for this in software (next section) rather than mechanically.
+
+\subsection{Recovering phase: calibration and unwrapping}\label{sec:heydemann}
+\textbf{Step 1: normalise.} Move the target over a few fringes and record $(A,B)$. Estimate the offsets and amplitudes from the extremes, $a_0=\tfrac12(A_\text{max}+A_\text{min})$, $a=\tfrac12(A_\text{max}-A_\text{min})$, and likewise for $B$:
+\begin{equation}
+  x=\frac{A-a_0}{a}=\cos\varphi,\qquad y=\frac{B-b_0}{b}=\cos(\varphi-\delta)=\sin(\varphi+\epsilon),\quad \epsilon\equiv\tfrac{\pi}{2}-\delta .
+\end{equation}
+\textbf{Step 2: estimate the quadrature error.} Averaged over uniformly distributed $\varphi$, $\langle xy\rangle=\tfrac12\sin\epsilon$, so
+\begin{equation}
+  \sin\epsilon = 2\langle xy\rangle .
+\end{equation}
+\textbf{Step 3: orthogonalise and take the angle.} Since $y=\sin\varphi\cos\epsilon+\cos\varphi\sin\epsilon$:
+\begin{equation}
+  \sin\varphi = \frac{y - x\sin\epsilon}{\cos\epsilon},\qquad
+  \varphi_\text{w} = \operatorname{atan2}\!\left(\sin\varphi,\ x\right)\in(-\pi,\pi].
+\end{equation}
+(This is a simplified version of the \emph{Heydemann correction}, which fits a general ellipse $Ax^2+Bxy+Cy^2+Dx+Ey=1$ by least squares and so handles all five error terms at once.)
+
+\noindent\textbf{Step 4: unwrap and scale.}
+\begin{equation}
+  \Phi_k = \Phi_{k-1} + \operatorname{wrap}\!\left(\varphi_{\text{w},k}-\varphi_{\text{w},k-1}\right),\qquad
+  \Delta L_k = \frac{\lambda_0}{4\pi\,n_\text{air}}\,\Phi_k .
+\end{equation}
+Unwrapping only works if the phase changes by less than $\pi$ between samples, i.e.\ the target moves less than $\lambda/4\approx\SI{129}{nm}$ per sample:
+\begin{equation}
+  v_\text{max} = \frac{\lambda}{4}\,f_s .
+  \label{eq:vmax}
+\end{equation}
+
+\paragraph{Resolution budget.} If the fringe amplitude fills about 1000 ADC counts and the noise is about 2 counts, the phase noise is $\sim$\SI{2}{mrad}, i.e.\ $\lambda/(4\pi)\times0.002\approx\SI{0.1}{nm}$. In practice vibration, air turbulence and leftover ellipse errors (\emph{periodic nonlinearity}, a few nm with period $\lambda/2$) dominate. Laser wavelength and air index set the \emph{accuracy}.
+
+%=====================================================================
+\section{Opto-mechanics}
+%=====================================================================
+Dimensions read from the FreeCAD sketches:
+\begin{center}\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+Part & File & Key dimensions / notes \\ \midrule
+Case & \texttt{Case.FCStd} & $120\times40$\,mm footprint, aluminium (CNC toolpaths included) \\
+Base plate & \texttt{BasePlate.FCStd} & $110\times30\times4$\,mm \\
+Rails & \texttt{DoubleBeam.FCStd} & 110\,mm long, 2 off \\
+Beam splitter & \texttt{Beamsplitter.FCStd} & $22\times13\times6$\,mm float glass, chamfered \\
+Mirror & \texttt{Mirror.FCStd} & $12\times8\times2$\,mm (use front-surface) \\
+Corner cube & \texttt{CornerCubeReflector.FCStd} & cut-down solid glass cube, $\sim$20\,mm \\
+Laser mount & \texttt{LaserMountA/C.FCStd} & aluminium; lens bore and thread-milled seat \\
+Sphere base & \texttt{SphereBase.FCStd} & spherical seat (probably for tip/tilt alignment)\inferred \\
+\bottomrule
+\end{tabular}
+\end{center}
+3D-printed jigs (\texttt{tools\_3dprinted/}) hold the glass for scoring and for grinding the edges to 22.0/22.4\,mm and 13.2/13.6\,mm on a diamond whetstone. Separate FreeCAD jigs hold the laser diode and mirror for gluing.
+
+%=====================================================================
+\section{Electronics}\label{sec:electronics}
+%=====================================================================
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.58\linewidth]{figs/PhotdiodeBoard.jpg}\hfill
+  \includegraphics[width=0.40\linewidth]{figs/ControllBoard.jpg}
+  \caption{Left: photodiode board v3.0 (TIA-Amplifier 1 with Phase A/B, 10\,V and 3.3\,V regulators, laser-diode filter, TIA-Amplifier 2 at the aperture). Right: control board v2.0 (STM32G431, U.FL Phase A/B inputs, 12-pin cable connector, trimmer RV1, XT30 12\,V input, USB, UART, display header).}
+  \label{fig:pdboard}
+\end{figure}
+
+\subsection{System architecture}
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[>=Latex,node distance=6mm and 8mm,
+  blk/.style={draw,rounded corners=2pt,align=center,font=\scriptsize,minimum height=7mm,fill=#1},blk/.default=white]
+  \node[blk=gray!10] (psu) {12\,V DC\\XT30};
+  \node[blk=yellow!15,right=of psu] (buck) {buck module\\$\to$5.3\,V};
+  \node[blk=yellow!15,right=of buck] (ldo) {MCP1825S\\3.3\,V (digital)};
+  \node[blk=yellow!15,below=of ldo] (ldoa) {MCP1700\\3.0\,V VDDA/VREF};
+  \node[blk=blue!10,right=12mm of ldo,minimum width=26mm,minimum height=16mm] (mcu) {STM32G431\\ADC1+ADC2 (sync)\\DAC1\_OUT2\\TIM PWM, I$^2$C, USB};
+  \node[blk=gray!10,above=of buck] (usb) {USB 5\,V};
+  \node[blk=green!12,below=of buck] (cs) {laser current sink\\LMV321 + BCX56};
+  \node[blk=green!12,left=of cs] (heat) {heater switch\\IRLML6244 PWM};
+  \node[blk=green!12,below=of mcu] (adc16) {MCP3426\\16-bit $\Delta\Sigma$ (NTCs)};
+  \draw[->] (psu)--(buck);
+  \draw[->] (buck)--node[above,font=\tiny]{D1}(ldo);
+  \draw[->] (usb)--node[left,font=\tiny]{D8}(buck);
+  \draw[->] (buck.south east)--(ldoa.west);
+  \draw[->] (ldo)--(mcu);
+  \draw[->] (adc16)--node[right,font=\tiny]{I$^2$C}(mcu);
+  \node[draw,dashed,inner sep=7pt,fit=(psu)(buck)(ldo)(ldoa)(mcu)(usb)(cs)(heat)(adc16),
+        label={[font=\scriptsize\bfseries,anchor=south west]north west:control board v2.0 (4-layer)}] (ctrl) {};
+  % photodiode board
+  \node[blk=cyan!10,below=24mm of heat.south west,anchor=north west] (tia) {4$\times$ SFH229 + TIA\\(2$\times$ OPA2375)};
+  \node[blk=cyan!10,right=of tia] (ref) {TL431 10.2\,V bias\\MCP1703 3.3\,V};
+  \node[blk=cyan!10,right=of ref] (flt) {CLC laser\\supply filter};
+  \node[draw,dashed,inner sep=7pt,fit=(tia)(ref)(flt),
+        label={[font=\scriptsize\bfseries,anchor=north west]south west:photodiode board v3 (inside case)}] (pdb) {};
+  \node[blk=red!10,right=14mm of flt] (ld) {laser mount:\\LD, heater, NTC1};
+  \draw[->] (flt)--node[above,font=\tiny]{JST-ZH 8}(ld);
+  \draw[<->,thick,blue!60!black] (ctrl.south) -- node[right,font=\tiny,align=left]{12-way PicoBlade (reversed)\\+ 2$\times$U.FL coax (Phase A/B)} (ctrl.south |- pdb.north);
+\end{tikzpicture}
+\caption{Block diagram rebuilt from the netlists. Power, laser current, heater and NTC signals pass through the photodiode board to an 8-pin JST-ZH connector on the laser mount.}
+\label{fig:block}
+\end{figure}
+
+\paragraph{Power tree (control board).} 12\,V on XT30 (J1) feeds a buck module (U2; the schematic labels it ``DCDC\_3.3V'', but it feeds the \emph{5\,V} rail through Schottky D1, so set it to about \SI{5.3}{V}). USB VBUS is diode-ORed in through D8, so the MCU can boot from USB alone, without the laser. 5\,V $\to$ MCP1825S $\to$ 3.3\,V digital. 5\,V $\to$ ferrite FB1 $\to$ MCP1700 $\to$ \textbf{3.0\,V VDDA}, which is also VREF+ for the STM32 ADC/DAC and the NTC pull-ups. A separate quiet analog rail keeps digital switching noise off the measurement.
+
+\subsection{Laser diode current source}
+Laser diodes are driven by \emph{current}, not voltage. Their I--V curve is so steep that a few mV changes the current a lot, and the optical power and wavelength follow the current. The design uses a classic op-amp--transistor current sink (\texttt{control\_board\_v2.0}, ``Laser Current Source''; simulated in LTspice: \texttt{LDCurrentReg.asc}).
+
+\begin{figure}[H]
+\centering
+\begin{circuitikz}[scale=0.82,transform shape,font=\small]
+  % set-point network
+  \draw (0,4) node[left]{VDDA 3.0\,V} to[R,l=$R_1$ 10k,o-*] (3,4);
+  \draw (0,2.4) node[left]{DAC PA5} to[L,l=FB2,o-] (1.3,2.4) to[R,l=$R_2$ 100k] (3,2.4) to[short,-*] (3,4);
+  \draw (3,4) -- (3,5.4) to[pR,l_=RV1 2k] (1.0,5.4) node[ground,rotate=-90]{};
+  \draw (3,2.4) to[C,l_=$C_{10}$ 100n,*-] (3,0.2) node[ground]{};
+  % op-amp (non-inverting input on top)
+  \draw (6,3.5) node[op amp,noinv input up](OA){};
+  \node at (OA.text) {\scriptsize U3};
+  \draw (3,4) -- (3,4 -| OA.+) -- (OA.+);
+  \draw (OA.-) -- ++(-0.6,0) coordinate(N);
+  \draw (OA.out) to[R,l=$R_3$ 1k,*-] ++(1.6,0) coordinate(bq);
+  \draw (bq) ++(0.5,0) node[npn](Q){};
+  \node[right] at (Q.east) {\scriptsize Q1 BCX56};
+  \draw (bq) -- (Q.B);
+  % emitter, sense resistor, feedback
+  \draw (Q.E) -- (Q.E |- 0,1.1) coordinate(EB);
+  \draw (EB) to[R,l=$R_5$ 10\,$\Omega$,*-] (EB |- 0,-0.5) node[ground]{};
+  \draw (EB) to[R,l=$R_4$ 10k] (N |- 0,1.1) coordinate(NB);
+  \draw (N) -- (N |- 0,2.15) coordinate(NC);
+  \draw (NC) to[short,*-] (NB);
+  \draw (OA.out) -- (OA.out |- 0,2.15) to[C,l=$C_9$ 100p] (NC);
+  \draw (NB) to[sD,l_=D3,invert,*-] ++(0,-1.6) node[ground]{};
+  % laser diode on collector
+  \draw (Q.C) -- ++(0,0.4) to[leD,l_=LD,invert] ++(0,1.6) to[short,-o] ++(0,0.3) node[above]{+12\,V (via CLC filter)};
+\end{circuitikz}
+\caption{Laser current sink. The op-amp drives Q1's base until the voltage across $R_5$ equals the set-point $V_+$, so $I_\text{LD}=V_+/R_5$ regardless of the diode's voltage. $C_9$/$R_4$ give a dominant pole for stability; D3 clamps the inverting input.}
+\label{fig:cs}
+\end{figure}
+
+\paragraph{Operating principle.} Negative feedback forces $V_-=V_+$, and $V_-$ follows the emitter voltage (no DC current in $R_4$), so
+\begin{equation}
+  I_\text{LD} \approx I_E = \frac{V_+}{R_5},\qquad R_5=\SI{10}{\ohm}\ \Rightarrow\ \SI{1}{mV}\ \hat{=}\ \SI{0.1}{mA}.
+\end{equation}
+The set-point is the Thévenin combination of the three resistors at the non-inverting input:
+\begin{equation}
+  V_+ = \frac{V_A/R_1 + V_\text{DAC}/R_2}{1/R_1 + 1/R_2 + 1/R_V},\qquad V_A=\SI{3.0}{V}.
+\end{equation}
+\begin{center}\small
+\begin{tabular}{@{}lcc@{}}
+\toprule
+Condition & $V_+$ & $I_\text{LD}$ \\ \midrule
+$R_V=0$ & 0 & \textbf{0\,mA} (safe start position) \\
+$R_V=\SI{1.31}{\kilo\ohm}$, DAC $=\SI{1.5}{V}$ & \SI{0.36}{V} & \SI{36}{mA} (PLT5\,516FA optimum) \\
+$R_V=\SI{2}{\kilo\ohm}$, DAC $=\SI{3.0}{V}$ & \SI{0.54}{V} & \SI{54}{mA} (hardware maximum) \\ \bottomrule
+\end{tabular}
+\end{center}
+\textbf{Design intent.} The trimmer RV1 sets the DC operating point. The DAC, weighted only by $R_2=\SI{100}{\kilo\ohm}$, adds a small \emph{fine trim / modulation}:
+\begin{equation}
+  \frac{dI_\text{LD}}{dV_\text{DAC}} = \frac{1}{R_2 R_5\,(1/R_1+1/R_2+1/R_V)} \approx \SI{1.14}{mA/V}\approx \SI{0.84}{\micro\ampere}\,\text{per LSB}.
+\end{equation}
+Because the hardware caps the current at \SI{54}{mA}, a firmware bug cannot push the diode toward its \SI{100}{mA} rating. $C_{10}$ with the source resistance ($\approx\SI{1.1}{\kilo\ohm}$) gives $\tau\approx\SI{0.11}{ms}$, which both filters DAC noise and soft-starts the laser.
+
+\paragraph{Supply filtering and transient protection.} On the photodiode board the 12\,V feed to the laser passes through FB2 $\to$ 3$\times$\SI{10}{\micro\farad} $\to$ FB3 $\to$ \SI{1}{\micro\farad}\,$\|$\,\SI{100}{nF}\,$\|$\,\SI{100}{pF}. All the capacitors are returned to \textbf{LD$-$}, not ground, so this CLC $\pi$-filter acts \emph{across the diode}. On the control board, C1 (\SI{10}{\micro\farad}, +12\,V to LD$-$) is annotated ``LTSpice simulation shows that \SI{10}{\micro\farad} suppress transient spikes''. Q1 dissipates $(12-V_F-0.36)\times I\approx\SI{0.2}{W}$ at \SI{36}{mA} (with $V_F\approx\SI{5.5}{V}$ for green InGaN), which is fine for SOT-89.
+
+\keypoint{Bring-up: before connecting the laser, put a dummy load (a red LED in series with a few silicon diodes) in its place, turn RV1 to 0\,$\Omega$, power up, and adjust RV1 while measuring the voltage across $R_5$ ($I=V_{R5}/\SI{10}{\ohm}$). Wear an ESD strap when handling the diode.}
+
+\subsection{Laser temperature control: heater and NTC}\label{sec:ntc}
+\paragraph{Heater driver.} PB3 (timer PWM, \SI{100}{Hz}, 12-bit) $\to$ $R_6=\SI{3.3}{\kilo\ohm}$ $\to$ gate of the logic-level MOSFET Q2 (IRLML6244), with $R_7=\SI{10}{\kilo\ohm}$ holding the line low during reset. The heater sits between +12\,V (\texttt{Heater+}) and Q2's drain (\texttt{Heater$-$}). D2 is a freewheel diode for any inductance in the heater leads. Average heater power is $P=D\,V^2/R_H$; for example \SI{100}{\ohm} at 50\,\% duty gives \SI{0.72}{W}. A heater can only \emph{add} heat, so the set-point must sit a few kelvin \emph{above} the warmest expected ambient temperature.
+
+\begin{figure}[H]
+\centering
+\begin{circuitikz}[scale=0.8,transform shape,font=\small]
+  \draw (0,3) node[left]{VDDA 3.0\,V} to[R,l=82k,o-*] (2.5,3) to[thR,l=NTC 100k] (2.5,0) node[ground]{};
+  \draw (2.5,3) to[L,l=FB3] (5,3) to[short,*-o] (6,3) node[right]{MCP3426 CH1+};
+  \draw (5,3) to[C,l=100n] (5,0) node[ground]{};
+  % heater switch
+  \draw (12,4) node[above]{+12\,V} to[short,o-*] (12,3.6) to[R,l_=$R_H$ heater] (12,1.9) to[short,-*] (12,1.6) coordinate(d);
+  \draw (d) node[nmos,anchor=D](M){};
+  \draw (M.S) node[ground]{};
+  \draw (M.G) to[R,l_=3.3k] ++(-1.8,0) coordinate(g) to[short,-o] ++(-0.6,0) node[left]{PB3 PWM};
+  \draw (g) to[R,l=10k,*-] ++(0,-1.4) node[ground]{};
+  \draw (d) -- (13.4,1.6) to[sD,l_=D2] (13.4,3.6) -- (12,3.6);
+\end{circuitikz}
+\caption{Left: NTC divider into the 16-bit $\Delta\Sigma$ ADC. Right: low-side PWM heater switch.}
+\end{figure}
+
+\paragraph{Temperature measurement.} The firmware's constants say each NTC is $R_0=\SI{100}{\kilo\ohm}$, $B=3950$. It sits in a divider with an \SI{82}{\kilo\ohm} pull-up from VDDA, and the divider is read by the MCP3426 (16 bits, internal \SI{2.048}{V} reference, \SI{62.5}{\micro\volt}/LSB). The NTC resistance is
+\begin{equation}
+  R_\text{NTC} = R_p\frac{V}{V_A - V},\qquad
+  \frac{1}{T} = \frac{1}{T_0} + \frac{1}{B}\ln\frac{R_\text{NTC}}{R_0}\quad(T_0=\SI{298.15}{K}).
+\end{equation}
+Sensitivity at \SI{25}{\celsius}: $dR/dT=-BR/T^2=\SI{-4.4}{\kilo\ohm\per\kelvin}$, which gives $dV/dT=\SI{-33}{mV/K}$, i.e.\ about \textbf{\SI{1.9}{mK} per LSB}. That is enough resolution to hold the wavelength at ppm level. The ADC's \SI{2.048}{V} full scale is exceeded once $R_\text{NTC}>\SI{176}{\kilo\ohm}$, i.e.\ below about \SI{12.8}{\celsius}.
+
+\keypoint{Firmware bug: \texttt{ntc\_voltage\_to\_temp()} defaults to \texttt{vcc=3.3}, but the pull-up is on VDDA $=$ \SI{3.0}{V}. At a true \SI{25}{\celsius} it reports \SI{29.6}{\celsius}. Pass \texttt{vcc=3.0f}. The bug does not affect closed-loop stability, only the absolute reading.}
+
+\subsection{Photodiode front-end: transimpedance amplifiers}
+A photodiode is a current source: $I_\text{ph}=\mathcal{R}P_\text{opt}$, with responsivity $\mathcal{R}$ of a few tenths of an A/W for silicon in the green (read the SFH229 spectral curve). The SFH229 is a fast PIN diode (\SI{10}{ns}) in a cheap 3\,mm LED package. Each diode feeds a transimpedance amplifier (TIA), an op-amp with a resistor $R_f$ from output to inverting input that converts current to voltage.
+
+\begin{figure}[H]
+\centering
+\begin{circuitikz}[scale=0.85,transform shape,font=\small]
+  \draw (0,0) node[op amp](OA){}; \node at (OA.text){\scriptsize OPA2375};
+  \draw (OA.+) -- ++(-0.6,0) node[left]{+3.3\,V};
+  \draw (OA.-) -- ++(-0.5,0) coordinate(n);
+  \draw (n) to[short,*-] ++(-1.4,0) coordinate(pd) to[pD,l=SFH229] ++(0,2.2) node[above]{+10.2\,V (TL431)};
+  \draw (n) -- ++(0,1.2) coordinate(t);
+  \draw (t) to[R,l_=$R_f$ 380k,*-] (t -| OA.out) coordinate(t2);
+  \draw (t2) to[short,*-] (OA.out);
+  \draw (t) -- ++(0,1.0) coordinate(c1) to[C,l=$C_f$ 100p / 10n] (c1 -| OA.out) -- (t2);
+  \draw (OA.out) to[short,*-] ++(0.6,0) to[R,l=50\,$\Omega$] ++(1.8,0) to[short,-o] ++(0.4,0) node[right]{U.FL $\to$ coax $\to$ 100\,pF $\to$ ADC};
+\end{circuitikz}
+\caption{One TIA channel. The photodiode is reverse-biased by $10.2-3.3\approx\SI{6.9}{V}$, which lowers its capacitance and speeds it up. Photocurrent pulls the output \emph{down} from 3.3\,V.}
+\end{figure}
+
+\paragraph{Transfer function.} The non-inverting input is held at \SI{3.3}{V}. Photocurrent flowing out of the anode into the summing node must leave through $R_f$:
+\begin{equation}
+  V_\text{out} = \SI{3.3}{V} - I_\text{ph}R_f,\qquad
+  f_{-3\text{dB}} = \frac{1}{2\pi R_fC_f}.
+\end{equation}
+\begin{center}\small
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+Channel & PD & $R_f$ & $C_f$ & $f_{-3\text{dB}}$ & then on control board \\ \midrule
+PhaseA / PhaseB (U2) & D2, D4 & \SI{380}{\kilo\ohm} & \SI{100}{pF} & \SI{4.2}{kHz} & 50\,$\Omega$ + coax $\to$ ADC1/ADC2 \\
+PD3 / PD4 (U3) & D3, D5 & \SI{380}{\kilo\ohm} & \SI{10}{nF} & \SI{42}{Hz} & 1.5\,k + \SI{100}{nF} ($f_c$\,=\,\SI{1.06}{kHz}) $\to$ PA2/PA1 \\ \bottomrule
+\end{tabular}
+\end{center}
+\begin{itemize}
+  \item \textbf{Gain.} \SI{380}{\kilo\ohm}: the output swings the full 3.3\,V at only $\SI{3.3}{V}/\SI{380}{\kilo\ohm}\approx\SI{8.7}{\micro\ampere}$, i.e.\ some tens of \si{\micro\watt} of light. The detectors are meant for a weak, partly reflected beam. If a channel sits at 0\,V, it is saturated.
+  \item \textbf{ADC headroom (worth checking).} VREF+ is \SI{3.0}{V} but the dark level is \SI{3.3}{V}, so the ADC clips until $I_\text{ph}R_f>\SI{0.3}{V}$ ($\approx\SI{0.8}{\micro\ampere}$). Keep the fringes inside 0--3.0\,V.
+  \item \textbf{Why 50\,$\Omega$ series resistors.} They isolate the op-amp output from the coax capacitance (which could make it oscillate) and back-terminate the line. The \SI{100}{pF} at the ADC pin is the charge reservoir for the SAR ADC's short (6.5-cycle) sampling window.
+  \item \textbf{Slow channels} (D3, D5 at the second spot) are low-passed to tens of Hz. They suit DC quantities such as total power, alignment and contrast monitoring, not fringe tracking.\inferred
+  \item \textbf{Bias reference.} TL431 with $R_3=\SI{6.8}{\kilo\ohm}$, $R_6=\SI{2.2}{\kilo\ohm}$: $V=2.495(1+R_3/R_6)=\SI{10.2}{V}$, fed from 12\,V through \SI{1}{\kilo\ohm} and filtered by FB1 and capacitors.
+\end{itemize}
+
+\paragraph{Speed limit.} The \SI{4.2}{kHz} TIA bandwidth, not the \SI{10}{ns} photodiode, sets the fastest fringe rate. That corresponds to a target speed of roughly $(\lambda/2)f_{-3\text{dB}}\approx\SI{1}{mm/s}$ at full amplitude. Faster motion is possible with smaller fringes, because both channels lag by the same phase and atan2 still works, but $C_f$ is the knob to change if you need speed.
+
+\subsection{Microcontroller and interfaces}
+\begin{itemize}
+  \item \textbf{STM32G431RB} (Cortex-M4F, 170\,MHz), \SI{12}{MHz} crystal (firmware: \texttt{HSE\_VALUE=12000000}).
+  \item \textbf{Simultaneous sampling}: PhaseA on PA7 (ADC2\_IN4), PhaseB on PB0 (ADC1\_IN15). In ADC \emph{dual regular-simultaneous mode} both are sampled at the same instant. If they were sampled one after the other, a moving target would show up as a false phase offset between the channels.
+  \item \textbf{DAC1\_OUT2} on PA5 sets the laser current trim. TIM PWM on PB3 drives the heater. I$^2$C (PC8/PC9) goes to the MCP3426. Another I$^2$C (PA8/PA9) goes to an optional display header.
+  \item \textbf{USB}: micro-B, flashed via the ROM DFU bootloader (hold BOOT on PB8-BOOT0, tap RESET) and used as a CDC serial port. \textbf{R20 (1.5\,k D+ pull-up) must not be fitted}, per the schematic note; the G4 has an internal one.
+  \item \textbf{ESD}: PRTR5V0U2X arrays on USB, UART4 (J4), RESET/BOOT, and both phase inputs.
+\end{itemize}
+
+\subsection{Interconnect}
+The 12-way PicoBlade cable is \emph{reversed}: pin $k$ on the control board meets pin $13-k$ on the photodiode board. This was checked against both netlists.
+\begin{center}\small
+\begin{tabular}{@{}cccl@{\hspace{2em}}cccl@{}}
+\toprule
+Ctrl & PD & & Signal & Ctrl & PD & & Signal\\ \midrule
+1 & 12 && GPIO4 (PC13) & 7 & 6 && GND \\
+2 & 11 && Heater$-$ & 8 & 5 && PD3 (slow) \\
+3 & 10 && Heater$+$ (12\,V) & 9 & 4 && PD4 (slow) \\
+4 & 9 && 12\,V supply for PD board & 10 & 3 && LD$-$ (to current sink)\\
+5 & 8 && NTC2 (air) & 11 & 2 && LD$+$ (12\,V, pre-filter) \\
+6 & 7 && NTC1 (laser) & 12 & 1 && GND \\ \bottomrule
+\end{tabular}
+\end{center}
+The laser connector on the photodiode board (J4, JST-ZH 8) carries: 1 Heater$-$, 2 GND, 3 +12\,V, 4 NTC1, 5 Heater$+$, 7 LD$-$, 8 LD$+$ (filtered). Pin 6 is unused.
+
+\paragraph{Laser diode board v2.} This small board (DS18B20 sensor, its own 2N7002 heater switch, four series heater resistors) is from an older generation and does not match the NTC-based control board. For the current stack, mount the NTC and heater directly on the laser mount. The schematic also notes that its laser symbol does not match the diode actually used.
+
+%=====================================================================
+\section{Firmware (current state)}\label{sec:firmware}
+%=====================================================================
+\texttt{firmware/firmware\_stm32g431} is a PlatformIO/Arduino-STM32 project and is described in the commit log as \emph{unfinished}. What it does today:
+\begin{enumerate}
+  \item Starts USB-CDC serial at 115200 baud and prints the clock and crystal frequency.
+  \item Configures the MCP3426 (gain 1, one-shot, 16-bit) and starts a conversion on CH1 (NTC1).
+  \item Initialises ADC1+ADC2 in dual simultaneous mode (\texttt{CDualSampleADC}, HAL level, 6.5-cycle sample time).
+  \item Sets the DAC (12-bit) to 1024 and starts the heater PWM at 100\,Hz, 50\,\% duty (open loop).
+  \item \textbf{Loop (every $\approx$\SI{10}{ms})}: reads PhaseA/PhaseB simultaneously; modulates the laser current sinusoidally ($2048\pm128$ LSB, $\pm\SI{0.1}{mA}$, a test of the current source); when a temperature conversion is ready, converts it to \si{\celsius} and restarts; prints \texttt{>T:}, \texttt{>PhaseA:}, \texttt{>PhaseB:} lines (Teleplot format, so you can plot them live).
+\end{enumerate}
+\textbf{Not implemented yet:} phase calculation, unwrapping, calibration, displacement output, a temperature control loop and the display. Note that at 100\,Hz sampling, Eq.~\eqref{eq:vmax} limits motion to $\lambda/4\times\SI{100}{Hz}\approx\SI{13}{\micro\metre\per\second}$. Real tracking needs timer-triggered ADC conversions with DMA at tens of kHz.
+
+\paragraph{The missing processing chain.}
+\begin{enumerate}
+  \item Timer at $f_s\approx$\,20--50\,kHz triggers the dual ADC; DMA fills a buffer.
+  \item For each sample: normalise with $(a_0,a,b_0,b)$, orthogonalise with $\epsilon$ (\S\ref{sec:heydemann}), $\varphi_\text{w}=\operatorname{atan2}$, unwrap into a 64-bit accumulator.
+  \item Calibration mode: collect $(A,B)$ over several fringes and update $a_0,a,b_0,b,\epsilon$ (or fit an ellipse).
+  \item Displacement $=\Phi\lambda_0/(4\pi n_\text{air}(T_\text{air},p))$, sent over USB.
+  \item PI loop on NTC1 $\to$ heater duty, with the set-point above ambient. Watch for mode-hop jumps (sudden steps of many fringes with no motion).
+\end{enumerate}
+
+%=====================================================================
+\section{Build sequence for an 8-day schedule}
+%=====================================================================
+\begin{description}[leftmargin=4.6em,style=sameline]
+  \item[Day 1] Order the PCBs (control board is 4-layer) with stencils on the fastest shipping, plus all parts (\texttt{BOM.md}), optics and goggles. Start CNC and 3D printing.
+  \item[Days 2--5] While waiting: cut and grind the beam splitter; lap the lenses off the SFH229s; set up PlatformIO and write the phase-processing code (\S\ref{sec:heydemann}) against synthetic $A,B$ data; prepare the laser mount (glue NTC and heater with thermal epoxy).
+  \item[Day 6] Assemble the control board. Check the rails: buck $\approx$\,5.3\,V, 3.3\,V, VDDA 3.0\,V. Flash over DFU. Check the dummy-load current source and the PWM.
+  \item[Day 7] Assemble the photodiode board. Check 10.2\,V and 3.3\,V, and the TIA dark level of 3.3\,V. Fit the laser and set \SI{36}{mA}. Rotate it for s-polarisation and check that it runs single-mode (stable, high-contrast fringes).
+  \item[Day 8] Align: overlap the returning spots on the detectors and look for a Lissajous ellipse on the Teleplot X--Y view. Calibrate, then verify against a micrometer stage or dial indicator.
+\end{description}
+\textbf{Risk:} PCB shipping alone can take 5--7 days. Use express shipping, or breadboard the current source and one TIA on day 2 so you can test the optics early.
+
+%=====================================================================
+\section{Summary of key equations}
+%=====================================================================
+\begin{center}\small
+\renewcommand{\arraystretch}{1.25}
+\begin{tabular}{@{}ll@{}}
+\toprule
+Interference & $I=I_0[1+V\cos\varphi]$,\quad $V=\gamma\,2\sqrt{I_1I_2}/(I_1+I_2)$ \\
+Displacement & $\Delta L=\lambda_0\Delta\varphi/(4\pi n)$; one fringe $=\lambda/2=\SI{258}{nm}$ \\
+Fresnel (45$^\circ$, $n$=1.52) & $R_s=9.7\%$, $R_p=0.9\%$; balanced port peak $4RT\approx32\%$ \\
+Ghost separation & $\Delta x=2t\tan\theta_t\cos\theta_i\approx\SI{4.5}{mm}$ \\
+Coherence & $L_c\approx\lambda^2/\Delta\lambda$; need $2|L_m-L_r|\ll L_c$ \\
+Quadrature recovery & $\sin\epsilon=2\langle xy\rangle$,\ $\varphi=\operatorname{atan2}\big((y-x\sin\epsilon)/\cos\epsilon,\ x\big)$ \\
+Max speed & $v_\text{max}=\lambda f_s/4$ \\
+Laser current & $I_\text{LD}=V_+/\SI{10}{\ohm}$, $V_+=\dfrac{V_A/R_1+V_\text{DAC}/R_2}{1/R_1+1/R_2+1/R_V}$, max \SI{54}{mA} \\
+NTC & $R=R_pV/(V_A-V)$,\ $1/T=1/T_0+\ln(R/R_0)/B$; \SI{1.9}{mK}/LSB \\
+TIA & $V_\text{out}=3.3\,\text{V}-I_\text{ph}R_f$,\ $f_c=1/(2\pi R_fC_f)=\SI{4.2}{kHz}$ / \SI{42}{Hz} \\
+TL431 bias & $V=2.495(1+6.8/2.2)=\SI{10.2}{V}$ \\ \bottomrule
+\end{tabular}
+\end{center}
+
+\paragraph{Provenance.} Circuit facts come from netlists extracted from the KiCad schematics; mechanical dimensions come from the FreeCAD sketch constraints; firmware behaviour comes from reading \texttt{src/}. Statements marked \inferred{} are engineering interpretations that the repository does not state explicitly.
+
+\end{document}
